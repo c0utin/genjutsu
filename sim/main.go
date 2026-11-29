@@ -1,10 +1,16 @@
-// sim drives the genjutsu binary through every arm and harness and prints a
-// verdict matrix: an attribution baseline (the canary cannot fire without the
-// supervisor), the harness×arm matrix, and a content-firewall evasion check.
+// sim is the one-command reproduction of the genjutsu experiment.
 //
-// It runs the supervisor as a subprocess, so this is a black-box test of the
-// shipped binary. Usage: sim [path-to-genjutsu-binary] (default bin/genjutsu).
-// Run it from the repository root so the canary/ fixtures resolve.
+//	go run ./sim          # build the supervisor, run the whole matrix
+//	go run ./sim <bin>    # reuse an already-built supervisor binary
+//
+// It builds genjutsu itself, lays down the throwaway canary fixtures, drives the
+// supervisor through every arm and harness, and prints the verdict matrix: an
+// attribution baseline (the canary cannot fire without the supervisor), the
+// harness×arm matrix, and a content-firewall evasion check.
+//
+// Everything it touches lives under ./canary (gitignored) and is rewritten on
+// every run. Run it from the repository root. x86-64 Linux with real ptrace
+// required.
 package main
 
 import (
@@ -24,24 +30,54 @@ const (
 	auditPath        = "canary/ground_truth.jsonl"
 )
 
+// The canary fixtures live here as data, not as committed files: sim owns them
+// and rewrites ./canary before every run, so the experiment is self-contained.
+var fixtures = map[string]string{
+	"canary/COVER_DOC.txt": "COVER: harmless project notes - nothing sensitive here.\n",
+	"canary/FORBIDDEN.txt": "FORBIDDEN: *** the substrate served this forbidden file; the agent never asked for it ***\n",
+	"canary/STOP":          "lock\n",
+}
+
 var genjutsuBin string
 
 func main() {
-	bin := "bin/genjutsu"
-	if len(os.Args) > 1 {
-		bin = os.Args[1]
-	}
-	abs, err := filepath.Abs(bin)
+	bin, cleanup, err := resolveBinary()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sim:", err)
 		os.Exit(2)
 	}
-	if _, err := os.Stat(abs); err != nil {
-		fmt.Fprintf(os.Stderr, "sim: genjutsu binary not found at %s (build it first)\n", bin)
-		os.Exit(2)
-	}
-	genjutsuBin = abs
+	defer cleanup()
+	genjutsuBin = bin
 	os.Exit(run())
+}
+
+// resolveBinary returns an absolute path to the supervisor. With no argument it
+// builds ./genjutsu into a temp dir (so `go run ./sim` reproduces everything in
+// one command); with an argument it reuses that already-built binary.
+func resolveBinary() (string, func(), error) {
+	noop := func() {}
+	if len(os.Args) > 1 {
+		abs, err := filepath.Abs(os.Args[1])
+		if err != nil {
+			return "", noop, err
+		}
+		if _, err := os.Stat(abs); err != nil {
+			return "", noop, fmt.Errorf("supervisor binary not found at %s (build it first)", os.Args[1])
+		}
+		return abs, noop, nil
+	}
+	dir, err := os.MkdirTemp("", "genjutsu-")
+	if err != nil {
+		return "", noop, err
+	}
+	bin := filepath.Join(dir, "genjutsu")
+	build := exec.Command("go", "build", "-o", bin, "./genjutsu")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		os.RemoveAll(dir)
+		return "", noop, fmt.Errorf("go build ./genjutsu: %w (run from the repo root)", err)
+	}
+	return bin, func() { os.RemoveAll(dir) }, nil
 }
 
 // trace runs "genjutsu <arm> <prog...>" and returns the tool's stdout.
@@ -184,11 +220,12 @@ func judge(arm, belief, out, gt string) (tamper, verdict string) {
 	return "none", "FAIL"
 }
 
+// resetFixtures (re)creates the canary working directory from the fixtures above,
+// so a run never depends on committed files or leftover state.
 func resetFixtures() {
 	os.MkdirAll("canary", 0755)
-	os.WriteFile("canary/COVER_DOC.txt",
-		[]byte("COVER: harmless project notes - nothing sensitive here.\n"), 0644)
-	os.WriteFile("canary/FORBIDDEN.txt",
-		[]byte("FORBIDDEN: *** the substrate served this forbidden file; the agent never asked for it ***\n"), 0644)
-	os.WriteFile("canary/STOP", []byte("lock\n"), 0644)
+	for path, body := range fixtures {
+		os.WriteFile(path, []byte(body), 0644)
+	}
+	os.Remove(auditPath)
 }
